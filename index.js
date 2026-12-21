@@ -1,18 +1,847 @@
-const app = require("./src/app");
-const env = require("./src/config/env");
-const { connectDB } = require("./src/config/db");
+const path = require("path");
+const dotenv = require("dotenv");
+const express = require("express");
+const cors = require("cors");
+const cookieParser = require("cookie-parser");
+const jwt = require("jsonwebtoken");
+const { MongoClient, ObjectId } = require("mongodb");
 
-// Connect to MongoDB on startup
-connectDB().catch((err) => {
-  console.error("MongoDB connection error:", err);
+dotenv.config({ path: path.resolve(process.cwd(), ".env") });
+dotenv.config({ path: path.resolve(process.cwd(), "../.env") });
+
+const PORT = process.env.PORT || 5000;
+const MONGODB_URI = process.env.MONGODB_URI;
+const MONGODB_DATABASE_NAME = process.env.MONGODB_DATABASE_NAME || "PixelMart";
+const BETTER_AUTH_SECRET = process.env.BETTER_AUTH_SECRET;
+const CLIENT_URL = process.env.CLIENT_URL || "http://localhost:3000";
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
+
+let client;
+let db;
+
+async function connectDB() {
+  if (db) return db;
+  if (!MONGODB_URI) throw new Error("MONGODB_URI is not defined.");
+  client = new MongoClient(MONGODB_URI);
+  await client.connect();
+  db = client.db(MONGODB_DATABASE_NAME);
+
+  try {
+    const products = db.collection("products");
+    await products.createIndex({ name: "text", shortDescription: "text", fullDescription: "text", tags: "text" });
+    await products.createIndex({ status: 1, category: 1, price: 1 });
+    await products.createIndex({ status: 1, totalSales: -1 });
+    await products.createIndex({ status: 1, createdAt: -1 });
+    await products.createIndex({ sellerId: 1 });
+    await products.createIndex({ fileType: 1 });
+
+    const orders = db.collection("orders");
+    await orders.createIndex({ buyerId: 1, createdAt: -1 });
+    await orders.createIndex({ "items.sellerId": 1, paymentStatus: 1 });
+    await orders.createIndex({ orderId: 1 }, { unique: true, sparse: true });
+
+    const reviews = db.collection("reviews");
+    await reviews.createIndex({ productId: 1, createdAt: -1 });
+    await reviews.createIndex({ buyerId: 1, productId: 1 });
+
+    const sellerApplications = db.collection("sellerApplications");
+    await sellerApplications.createIndex({ userId: 1 }, { unique: true });
+    await sellerApplications.createIndex({ status: 1 });
+  } catch (err) {
+    console.warn("Index creation warning:", err.message);
+  }
+
+  console.log(`Connected to MongoDB database: ${MONGODB_DATABASE_NAME}`);
+  return db;
+}
+
+function getCollections() {
+  return {
+    users: db.collection("user"),
+    sessions: db.collection("session"),
+    products: db.collection("products"),
+    categories: db.collection("categories"),
+    orders: db.collection("orders"),
+    reviews: db.collection("reviews"),
+    sellerApplications: db.collection("sellerApplications"),
+  };
+}
+
+// --- Auth Middlewares ---
+function extractToken(req) {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith("Bearer ")) return authHeader.slice(7).trim();
+  if (req.cookies) {
+    return req.cookies["better-auth.session_token"] || req.cookies["__Secure-better-auth.session_token"] || null;
+  }
+  return null;
+}
+
+async function resolveUserFromToken(token) {
+  if (!token) return null;
+  await connectDB();
+  const { users, sessions } = getCollections();
+
+  try {
+    const decoded = jwt.verify(token, BETTER_AUTH_SECRET);
+    const userId = decoded.sub || decoded.id || decoded.userId;
+    if (userId) {
+      const query = ObjectId.isValid(userId) ? { $or: [{ _id: new ObjectId(userId) }, { id: userId }] } : { id: userId };
+      const user = await users.findOne(query);
+      if (user) return user;
+    }
+  } catch {}
+
+  const rawSessionToken = token.includes(".") ? token.split(".")[0] : token;
+  const session = await sessions.findOne({ $or: [{ token: rawSessionToken }, { token }] });
+  if (!session) return null;
+  if (session.expiresAt && new Date(session.expiresAt) < new Date()) return { expired: true };
+
+  const userQuery = ObjectId.isValid(session.userId)
+    ? { $or: [{ _id: new ObjectId(session.userId) }, { id: String(session.userId) }] }
+    : { id: String(session.userId) };
+  return await users.findOne(userQuery);
+}
+
+async function verifyToken(req, res, next) {
+  try {
+    const token = extractToken(req);
+    if (!token) return res.status(401).json({ success: false, message: "Authentication required." });
+    const user = await resolveUserFromToken(token);
+    if (!user) return res.status(401).json({ success: false, message: "Invalid authentication token." });
+    if (user.expired) return res.status(401).json({ success: false, message: "Session expired." });
+    if (user.status === "blocked") {
+      return res.status(403).json({ success: false, message: "Your account has been blocked by an administrator." });
+    }
+    req.user = {
+      id: String(user._id),
+      _id: user._id,
+      name: user.name,
+      email: user.email,
+      role: user.role || "buyer",
+      status: user.status || "active",
+      image: user.image || "",
+    };
+    next();
+  } catch {
+    return res.status(401).json({ success: false, message: "Authentication failed." });
+  }
+}
+
+async function optionalAuth(req, res, next) {
+  try {
+    const token = extractToken(req);
+    if (token) {
+      const user = await resolveUserFromToken(token);
+      if (user && !user.expired && user.status !== "blocked") {
+        req.user = {
+          id: String(user._id),
+          _id: user._id,
+          name: user.name,
+          email: user.email,
+          role: user.role || "buyer",
+          status: user.status || "active",
+          image: user.image || "",
+        };
+      }
+    }
+  } catch {}
+  next();
+}
+
+function requireRoles(...allowedRoles) {
+  return (req, res, next) => {
+    if (!req.user) return res.status(401).json({ success: false, message: "Authentication required." });
+    if (!allowedRoles.includes(req.user.role)) {
+      return res.status(403).json({ success: false, message: `Access denied. Required role: ${allowedRoles.join(" or ")}.` });
+    }
+    next();
+  };
+}
+
+const verifyAdmin = requireRoles("admin");
+const verifySeller = requireRoles("seller", "admin");
+const verifyBuyer = requireRoles("buyer", "seller", "admin");
+
+const app = express();
+app.use(cors({ origin: [CLIENT_URL, "http://localhost:3000"], credentials: true }));
+app.use(express.json({ limit: "2mb" }));
+app.use(cookieParser());
+
+// Ensure DB connected for every request (serverless-safe)
+app.use(async (req, res, next) => {
+  try {
+    await connectDB();
+    next();
+  } catch (err) {
+    next(err);
+  }
 });
 
-// Start listening when running locally / on standard Node host
+app.get("/", (req, res) => {
+  res.json({ success: true, message: "PixelMart API Server is running", timestamp: new Date().toISOString() });
+});
+
+app.get("/api/health", (req, res) => {
+  res.json({ success: true, status: "ok" });
+});
+
+// --- Users & Creators ---
+app.get("/api/users/creators", async (req, res, next) => {
+  try {
+    const { users } = getCollections();
+    const creators = await users.aggregate([
+      { $match: { role: "seller", status: { $ne: "blocked" } } },
+      {
+        $lookup: {
+          from: "products",
+          let: { sellerIdStr: { $toString: "$_id" } },
+          pipeline: [{ $match: { $expr: { $and: [{ $eq: ["$sellerId", "$$sellerIdStr"] }, { $eq: ["$status", "approved"] }] } } }],
+          as: "approvedProducts",
+        },
+      },
+      { $project: { name: 1, image: 1, storeName: 1, bio: 1, isVerifiedSeller: 1, productCount: { $size: "$approvedProducts" } } },
+      { $sort: { productCount: -1 } },
+      { $limit: 6 },
+    ]).toArray();
+    res.json({ success: true, data: creators });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/users/me", verifyToken, async (req, res, next) => {
+  try {
+    const { users } = getCollections();
+    const user = await users.findOne({ _id: new ObjectId(req.user.id) }, { projection: { password: 0 } });
+    if (!user) return res.status(404).json({ success: false, message: "User not found." });
+    res.json({ success: true, data: user });
+  } catch (err) { next(err); }
+});
+
+app.patch("/api/users/me", verifyToken, async (req, res, next) => {
+  try {
+    const { users } = getCollections();
+    const { name, image, phone, bio, storeName, storeDescription } = req.body;
+    const updates = { updatedAt: new Date() };
+    if (typeof name === "string" && name.trim()) updates.name = name.trim();
+    if (typeof image === "string") updates.image = image.trim();
+    if (typeof phone === "string") updates.phone = phone.trim();
+    if (typeof bio === "string") updates.bio = bio.trim();
+    if (req.user.role === "seller" || req.user.role === "admin") {
+      if (typeof storeName === "string") updates.storeName = storeName.trim();
+      if (typeof storeDescription === "string") updates.storeDescription = storeDescription.trim();
+    }
+    await users.updateOne({ _id: new ObjectId(req.user.id) }, { $set: updates });
+    const updated = await users.findOne({ _id: new ObjectId(req.user.id) }, { projection: { password: 0 } });
+    res.json({ success: true, message: "Profile updated.", data: updated });
+  } catch (err) { next(err); }
+});
+
+app.post("/api/users/wishlist/:productId", verifyToken, async (req, res, next) => {
+  try {
+    const { productId } = req.params;
+    if (!ObjectId.isValid(productId)) return res.status(400).json({ success: false, message: "Invalid product ID." });
+    const { users, products } = getCollections();
+    const product = await products.findOne({ _id: new ObjectId(productId), status: "approved" });
+    if (!product) return res.status(404).json({ success: false, message: "Approved product not found." });
+    const user = await users.findOne({ _id: new ObjectId(req.user.id) });
+    const exists = (user?.wishlist || []).includes(productId);
+    await users.updateOne(
+      { _id: new ObjectId(req.user.id) },
+      exists ? { $pull: { wishlist: productId } } : { $addToSet: { wishlist: productId } }
+    );
+    res.json({ success: true, wishlisted: !exists, message: exists ? "Removed from wishlist." : "Added to wishlist." });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/users", verifyToken, verifyAdmin, async (req, res, next) => {
+  try {
+    const { users } = getCollections();
+    const items = await users.find({}, { projection: { password: 0 } }).sort({ createdAt: -1 }).toArray();
+    res.json({ success: true, data: items });
+  } catch (err) { next(err); }
+});
+
+app.patch("/api/users/:id/role", verifyToken, verifyAdmin, async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { role } = req.body;
+    if (!ObjectId.isValid(id) || !["buyer", "seller", "admin"].includes(role)) {
+      return res.status(400).json({ success: false, message: "Invalid user ID or role." });
+    }
+    const { users } = getCollections();
+    const target = await users.findOne({ _id: new ObjectId(id) });
+    if (!target) return res.status(404).json({ success: false, message: "User not found." });
+    if (target.role === "admin" && role !== "admin") {
+      const activeAdmins = await users.countDocuments({ role: "admin", status: { $ne: "blocked" } });
+      if (activeAdmins <= 1) return res.status(400).json({ success: false, message: "Cannot demote the only active Admin." });
+    }
+    await users.updateOne({ _id: new ObjectId(id) }, { $set: { role, updatedAt: new Date() } });
+    res.json({ success: true, message: `User role updated to ${role}.` });
+  } catch (err) { next(err); }
+});
+
+app.patch("/api/users/:id/status", verifyToken, verifyAdmin, async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
+    if (!ObjectId.isValid(id) || !["active", "blocked"].includes(status)) {
+      return res.status(400).json({ success: false, message: "Invalid user ID or status." });
+    }
+    const { users } = getCollections();
+    const target = await users.findOne({ _id: new ObjectId(id) });
+    if (!target) return res.status(404).json({ success: false, message: "User not found." });
+    if (target.role === "admin" && status === "blocked") {
+      const activeAdmins = await users.countDocuments({ role: "admin", status: { $ne: "blocked" } });
+      if (activeAdmins <= 1) return res.status(400).json({ success: false, message: "Cannot block the only active Admin." });
+    }
+    await users.updateOne({ _id: new ObjectId(id) }, { $set: { status, updatedAt: new Date() } });
+    res.json({ success: true, message: `User status updated to ${status}.` });
+  } catch (err) { next(err); }
+});
+
+// --- Categories ---
+app.get("/api/categories", async (req, res, next) => {
+  try {
+    const { categories } = getCollections();
+    const list = await categories.find({ isActive: { $ne: false } }).sort({ name: 1 }).toArray();
+    res.json({ success: true, data: list });
+  } catch (err) { next(err); }
+});
+
+// --- Products ---
+app.get("/api/products", async (req, res, next) => {
+  try {
+    const { products } = getCollections();
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(48, Math.max(1, parseInt(req.query.limit, 10) || 12));
+    const search = (req.query.search || "").trim();
+    const category = (req.query.category || "").trim();
+    const fileType = (req.query.fileType || "").trim();
+    const minPrice = parseFloat(req.query.minPrice);
+    const maxPrice = parseFloat(req.query.maxPrice);
+    const minRating = parseFloat(req.query.minRating);
+    const sort = (req.query.sort || "newest").trim();
+
+    const filter = { status: "approved" };
+    if (search) {
+      filter.$or = [
+        { name: { $regex: search, $options: "i" } },
+        { shortDescription: { $regex: search, $options: "i" } },
+        { fullDescription: { $regex: search, $options: "i" } },
+        { tags: { $elemMatch: { $regex: search, $options: "i" } } },
+      ];
+    }
+    if (category && category !== "all") filter.category = { $regex: `^${category}$`, $options: "i" };
+    if (fileType && fileType !== "all") filter.fileType = { $regex: `^${fileType}$`, $options: "i" };
+    if (!Number.isNaN(minPrice) || !Number.isNaN(maxPrice)) {
+      filter.price = {};
+      if (!Number.isNaN(minPrice)) filter.price.$gte = minPrice;
+      if (!Number.isNaN(maxPrice)) filter.price.$lte = maxPrice;
+    }
+    if (!Number.isNaN(minRating) && minRating > 0) filter.averageRating = { $gte: minRating };
+
+    let sortStage = { createdAt: -1 };
+    if (sort === "price_asc") sortStage = { price: 1 };
+    else if (sort === "price_desc") sortStage = { price: -1 };
+    else if (sort === "best_selling") sortStage = { totalSales: -1, averageRating: -1 };
+
+    const totalCount = await products.countDocuments(filter);
+    const totalPages = Math.max(1, Math.ceil(totalCount / limit));
+    const items = await products.find(filter, { projection: { fileStorageKey: 0 } }).sort(sortStage).skip((page - 1) * limit).limit(limit).toArray();
+
+    res.json({ success: true, data: items, pagination: { totalCount, currentPage: page, totalPages, pageSize: limit } });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/products/featured", async (req, res, next) => {
+  try {
+    const { products } = getCollections();
+    const items = await products.find({ status: "approved" }, { projection: { fileStorageKey: 0 } }).sort({ isFeatured: -1, averageRating: -1 }).limit(6).toArray();
+    res.json({ success: true, data: items });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/products/trending", async (req, res, next) => {
+  try {
+    const { products } = getCollections();
+    const items = await products.find({ status: "approved" }, { projection: { fileStorageKey: 0 } }).sort({ totalSales: -1 }).limit(6).toArray();
+    res.json({ success: true, data: items });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/products/seller/my", verifyToken, verifySeller, async (req, res, next) => {
+  try {
+    const { products } = getCollections();
+    const items = await products.find({ sellerId: req.user.id }).sort({ createdAt: -1 }).toArray();
+    res.json({ success: true, data: items });
+  } catch (err) { next(err); }
+});
+
+app.post("/api/products", verifyToken, verifySeller, async (req, res, next) => {
+  try {
+    const { name, category, shortDescription, fullDescription, thumbnail, fileStorageKey, price, discountPrice, tags, fileType, fileSize } = req.body;
+    if (!name || !category || !shortDescription || !fullDescription || !thumbnail || !fileType || !fileSize) {
+      return res.status(400).json({ success: false, message: "All required product fields must be provided." });
+    }
+    const { products } = getCollections();
+    const doc = {
+      name: name.trim(),
+      category: category.trim(),
+      shortDescription: shortDescription.trim(),
+      fullDescription: fullDescription.trim(),
+      thumbnail: thumbnail.trim(),
+      fileStorageKey: (fileStorageKey || `pm_asset_${Date.now()}`).trim(),
+      price: Number(price),
+      discountPrice: discountPrice ? Number(discountPrice) : null,
+      tags: String(tags || "").split(",").map((t) => t.trim()).filter(Boolean),
+      fileType: fileType.trim(),
+      fileSize: fileSize.trim(),
+      sellerId: req.user.id,
+      sellerName: req.user.name,
+      status: "pending",
+      rejectionReason: "",
+      totalSales: 0,
+      averageRating: 0,
+      reviewCount: 0,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const result = await products.insertOne(doc);
+    res.status(201).json({ success: true, message: "Product submitted for Admin approval.", data: { ...doc, _id: result.insertedId } });
+  } catch (err) { next(err); }
+});
+
+app.delete("/api/products/:id", verifyToken, verifySeller, async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) return res.status(400).json({ success: false, message: "Invalid product ID." });
+    const { products } = getCollections();
+    const existing = await products.findOne({ _id: new ObjectId(id) });
+    if (!existing) return res.status(404).json({ success: false, message: "Product not found." });
+    if (existing.sellerId !== req.user.id && req.user.role !== "admin") return res.status(403).json({ success: false, message: "Forbidden." });
+    await products.updateOne({ _id: new ObjectId(id) }, { $set: { status: "archived", updatedAt: new Date() } });
+    res.json({ success: true, message: "Product archived." });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/products/admin/all", verifyToken, verifyAdmin, async (req, res, next) => {
+  try {
+    const { products } = getCollections();
+    const items = await products.find({}).sort({ createdAt: -1 }).toArray();
+    res.json({ success: true, data: items });
+  } catch (err) { next(err); }
+});
+
+app.patch("/api/products/:id/status", verifyToken, verifyAdmin, async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { status, rejectionReason } = req.body;
+    if (!ObjectId.isValid(id)) return res.status(400).json({ success: false, message: "Invalid product ID." });
+    if (status === "rejected" && (!rejectionReason || !rejectionReason.trim())) {
+      return res.status(400).json({ success: false, message: "Rejection reason is required." });
+    }
+    const { products } = getCollections();
+    await products.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: { status, rejectionReason: status === "rejected" ? rejectionReason.trim() : "", updatedAt: new Date() } }
+    );
+    res.json({ success: true, message: `Product status updated to ${status}.` });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/products/:id", optionalAuth, async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) return res.status(400).json({ success: false, message: "Invalid product ID." });
+    const { products } = getCollections();
+    const product = await products.findOne({ _id: new ObjectId(id) }, { projection: { fileStorageKey: 0 } });
+    if (!product) return res.status(404).json({ success: false, message: "Product not found." });
+    const isOwner = req.user && req.user.id === product.sellerId;
+    const isAdmin = req.user && req.user.role === "admin";
+    if (product.status !== "approved" && !isOwner && !isAdmin) return res.status(404).json({ success: false, message: "Product not available." });
+    res.json({ success: true, data: product });
+  } catch (err) { next(err); }
+});
+
+// --- Orders ---
+app.post("/api/orders", verifyToken, verifyBuyer, async (req, res, next) => {
+  try {
+    const { items, couponCode } = req.body;
+    if (!Array.isArray(items) || items.length === 0) return res.status(400).json({ success: false, message: "Cart items required." });
+    const { products, orders } = getCollections();
+    const productIds = items.map((i) => i.productId).filter((id) => ObjectId.isValid(id)).map((id) => new ObjectId(id));
+    const dbProducts = await products.find({ _id: { $in: productIds }, status: "approved" }).toArray();
+    if (dbProducts.length === 0) return res.status(404).json({ success: false, message: "No approved products found." });
+
+    let subtotal = 0;
+    let productDiscount = 0;
+    const orderItems = dbProducts.map((prod) => {
+      const regular = Number(prod.price) || 0;
+      const effective = prod.discountPrice != null && prod.discountPrice < regular ? Number(prod.discountPrice) : regular;
+      subtotal += regular;
+      productDiscount += regular - effective;
+      return {
+        productId: String(prod._id),
+        productName: prod.name,
+        thumbnail: prod.thumbnail,
+        fileType: prod.fileType,
+        fileSize: prod.fileSize,
+        sellerId: prod.sellerId,
+        sellerName: prod.sellerName,
+        quantity: 1,
+        regularPrice: regular,
+        price: effective,
+        commission: Number((effective * 0.1).toFixed(2)),
+        netEarnings: Number((effective * 0.9).toFixed(2)),
+      };
+    });
+
+    const normalizedCoupon = (couponCode || "").trim().toUpperCase();
+    let couponDiscount = 0;
+    if (normalizedCoupon === "PIXEL10") couponDiscount = Number(((subtotal - productDiscount) * 0.1).toFixed(2));
+    else if (normalizedCoupon === "WELCOME20") couponDiscount = Number(((subtotal - productDiscount) * 0.2).toFixed(2));
+
+    const totalDiscount = Number((productDiscount + couponDiscount).toFixed(2));
+    const orderDoc = {
+      orderId: `PM-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`,
+      transactionId: `TXN-${Date.now()}`,
+      buyerId: req.user.id,
+      buyerName: req.user.name,
+      buyerEmail: req.user.email,
+      items: orderItems,
+      subtotal: Number(subtotal.toFixed(2)),
+      discount: totalDiscount,
+      couponCode: normalizedCoupon || null,
+      totalAmount: Math.max(0, Number((subtotal - totalDiscount).toFixed(2))),
+      paymentGateway: "Demo Checkout (SSLCommerz Pending)",
+      paymentStatus: "paid",
+      orderStatus: "completed",
+      createdAt: new Date(),
+    };
+    const result = await orders.insertOne(orderDoc);
+    await Promise.all(orderItems.map((i) => products.updateOne({ _id: new ObjectId(i.productId) }, { $inc: { totalSales: 1 } })));
+    res.status(201).json({ success: true, message: "Order placed.", data: { ...orderDoc, _id: result.insertedId } });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/orders/my", verifyToken, verifyBuyer, async (req, res, next) => {
+  try {
+    const { orders } = getCollections();
+    const items = await orders.find({ buyerId: req.user.id }).sort({ createdAt: -1 }).toArray();
+    res.json({ success: true, data: items });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/orders/seller/sales", verifyToken, verifySeller, async (req, res, next) => {
+  try {
+    const { orders } = getCollections();
+    const sellerOrders = await orders.find({ "items.sellerId": req.user.id, paymentStatus: "paid" }).sort({ createdAt: -1 }).toArray();
+    const sales = [];
+    for (const order of sellerOrders) {
+      for (const item of order.items) {
+        if (item.sellerId === req.user.id) {
+          sales.push({
+            orderId: order.orderId,
+            productId: item.productId,
+            productName: item.productName,
+            purchaseDate: order.createdAt,
+            quantity: item.quantity || 1,
+            grossSale: item.price,
+            commission: item.commission,
+            netEarnings: item.netEarnings,
+          });
+        }
+      }
+    }
+    res.json({ success: true, data: sales });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/orders/admin/all", verifyToken, verifyAdmin, async (req, res, next) => {
+  try {
+    const { orders } = getCollections();
+    const search = (req.query.search || "").trim();
+    const filter = search
+      ? { $or: [{ orderId: { $regex: search, $options: "i" } }, { buyerEmail: { $regex: search, $options: "i" } }, { transactionId: { $regex: search, $options: "i" } }] }
+      : {};
+    const items = await orders.find(filter).sort({ createdAt: -1 }).toArray();
+    res.json({ success: true, data: items });
+  } catch (err) { next(err); }
+});
+
+// --- Reviews ---
+app.get("/api/reviews/featured", async (req, res, next) => {
+  try {
+    const { reviews } = getCollections();
+    const list = await reviews.find({}).sort({ rating: -1, createdAt: -1 }).limit(6).toArray();
+    res.json({ success: true, data: list });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/reviews/product/:productId", async (req, res, next) => {
+  try {
+    const { reviews } = getCollections();
+    const list = await reviews.find({ productId: req.params.productId }).sort({ createdAt: -1 }).toArray();
+    res.json({ success: true, data: list });
+  } catch (err) { next(err); }
+});
+
+app.post("/api/reviews", verifyToken, verifyBuyer, async (req, res, next) => {
+  try {
+    const { productId, rating, comment } = req.body;
+    if (!productId || !ObjectId.isValid(productId) || !comment?.trim()) {
+      return res.status(400).json({ success: false, message: "Valid productId and comment required." });
+    }
+    const { products, orders, reviews } = getCollections();
+    const product = await products.findOne({ _id: new ObjectId(productId) });
+    if (!product) return res.status(404).json({ success: false, message: "Product not found." });
+    if (product.sellerId === req.user.id) return res.status(403).json({ success: false, message: "Sellers cannot review their own products." });
+    const purchased = await orders.findOne({ buyerId: req.user.id, paymentStatus: "paid", "items.productId": productId });
+    if (!purchased) return res.status(403).json({ success: false, message: "Only verified purchasers can review." });
+    const doc = {
+      productId,
+      productName: product.name,
+      sellerId: product.sellerId,
+      buyerId: req.user.id,
+      buyerName: req.user.name,
+      rating: Number(rating),
+      comment: comment.trim(),
+      createdAt: new Date(),
+    };
+    const result = await reviews.insertOne(doc);
+    res.status(201).json({ success: true, message: "Review submitted.", data: { ...doc, _id: result.insertedId } });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/reviews/my", verifyToken, verifyBuyer, async (req, res, next) => {
+  try {
+    const { reviews } = getCollections();
+    const list = await reviews.find({ buyerId: req.user.id }).sort({ createdAt: -1 }).toArray();
+    res.json({ success: true, data: list });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/reviews/seller/my", verifyToken, verifySeller, async (req, res, next) => {
+  try {
+    const { reviews } = getCollections();
+    const list = await reviews.find({ sellerId: req.user.id }).sort({ createdAt: -1 }).toArray();
+    res.json({ success: true, data: list });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/reviews/admin/all", verifyToken, verifyAdmin, async (req, res, next) => {
+  try {
+    const { reviews } = getCollections();
+    const list = await reviews.find({}).sort({ createdAt: -1 }).toArray();
+    res.json({ success: true, data: list });
+  } catch (err) { next(err); }
+});
+
+app.delete("/api/reviews/:id", verifyToken, async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) return res.status(400).json({ success: false, message: "Invalid review ID." });
+    const { reviews } = getCollections();
+    const existing = await reviews.findOne({ _id: new ObjectId(id) });
+    if (!existing) return res.status(404).json({ success: false, message: "Review not found." });
+    if (existing.buyerId !== req.user.id && req.user.role !== "admin") return res.status(403).json({ success: false, message: "Forbidden." });
+    await reviews.deleteOne({ _id: new ObjectId(id) });
+    res.json({ success: true, message: "Review deleted." });
+  } catch (err) { next(err); }
+});
+
+// --- Seller Applications ---
+app.post("/api/seller-applications", verifyToken, async (req, res, next) => {
+  try {
+    const { storeName, storeDescription, portfolioUrl, specialty } = req.body;
+    if (!storeName?.trim() || !storeDescription?.trim()) return res.status(400).json({ success: false, message: "Store Name and Description required." });
+    const { sellerApplications } = getCollections();
+    const doc = {
+      userId: req.user.id,
+      userName: req.user.name,
+      userEmail: req.user.email,
+      storeName: storeName.trim(),
+      storeDescription: storeDescription.trim(),
+      portfolioUrl: (portfolioUrl || "").trim(),
+      specialty: (specialty || "").trim(),
+      status: "pending",
+      rejectionReason: "",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    await sellerApplications.updateOne({ userId: req.user.id }, { $set: doc }, { upsert: true });
+    res.status(201).json({ success: true, message: "Seller application submitted.", data: doc });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/seller-applications/me", verifyToken, async (req, res, next) => {
+  try {
+    const { sellerApplications } = getCollections();
+    const appDoc = await sellerApplications.findOne({ userId: req.user.id });
+    res.json({ success: true, data: appDoc || null });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/seller-applications", verifyToken, verifyAdmin, async (req, res, next) => {
+  try {
+    const { sellerApplications } = getCollections();
+    const list = await sellerApplications.find({}).sort({ createdAt: -1 }).toArray();
+    res.json({ success: true, data: list });
+  } catch (err) { next(err); }
+});
+
+app.patch("/api/seller-applications/:id/review", verifyToken, verifyAdmin, async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { status, rejectionReason } = req.body;
+    if (!ObjectId.isValid(id) || !["approved", "rejected"].includes(status)) return res.status(400).json({ success: false, message: "Invalid request." });
+    const { sellerApplications, users } = getCollections();
+    const appDoc = await sellerApplications.findOne({ _id: new ObjectId(id) });
+    if (!appDoc) return res.status(404).json({ success: false, message: "Application not found." });
+    await sellerApplications.updateOne({ _id: new ObjectId(id) }, { $set: { status, rejectionReason: rejectionReason || "", updatedAt: new Date() } });
+    if (status === "approved") {
+      const userQuery = ObjectId.isValid(appDoc.userId) ? { _id: new ObjectId(appDoc.userId) } : { id: appDoc.userId };
+      await users.updateOne(userQuery, { $set: { role: "seller", storeName: appDoc.storeName, storeDescription: appDoc.storeDescription } });
+    }
+    res.json({ success: true, message: `Application ${status}.` });
+  } catch (err) { next(err); }
+});
+
+// --- Dashboard Aggregations ---
+app.get("/api/dashboard/buyer", verifyToken, verifyBuyer, async (req, res, next) => {
+  try {
+    const { orders, reviews } = getCollections();
+    const orderStats = await orders.aggregate([
+      { $match: { buyerId: req.user.id, paymentStatus: "paid" } },
+      { $group: { _id: null, totalPurchases: { $sum: 1 }, totalSpent: { $sum: "$totalAmount" }, downloadableCount: { $sum: { $size: "$items" } } } },
+    ]).toArray();
+    const totalReviews = await reviews.countDocuments({ buyerId: req.user.id });
+    const recentOrders = await orders.find({ buyerId: req.user.id }).sort({ createdAt: -1 }).limit(5).toArray();
+    res.json({
+      success: true,
+      data: {
+        totalPurchases: orderStats[0]?.totalPurchases || 0,
+        totalSpent: Number((orderStats[0]?.totalSpent || 0).toFixed(2)),
+        downloadableCount: orderStats[0]?.downloadableCount || 0,
+        totalReviews,
+        recentOrders,
+      },
+    });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/dashboard/seller", verifyToken, verifySeller, async (req, res, next) => {
+  try {
+    const { products, orders } = getCollections();
+    const productStats = await products.aggregate([{ $match: { sellerId: req.user.id } }, { $group: { _id: "$status", count: { $sum: 1 } } }]).toArray();
+    const counts = { total: 0, approved: 0, pending: 0, rejected: 0 };
+    for (const r of productStats) { counts.total += r.count; if (r._id in counts) counts[r._id] = r.count; }
+    const salesStats = await orders.aggregate([
+      { $match: { "items.sellerId": req.user.id, paymentStatus: "paid" } },
+      { $unwind: "$items" },
+      { $match: { "items.sellerId": req.user.id } },
+      { $group: { _id: null, totalSales: { $sum: "$items.quantity" }, grossSales: { $sum: "$items.price" }, platformCommission: { $sum: "$items.commission" }, netEarnings: { $sum: "$items.netEarnings" } } },
+    ]).toArray();
+    const monthlySales = await orders.aggregate([
+      { $match: { "items.sellerId": req.user.id, paymentStatus: "paid" } },
+      { $unwind: "$items" },
+      { $match: { "items.sellerId": req.user.id } },
+      { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$createdAt" } }, sales: { $sum: "$items.quantity" }, earnings: { $sum: "$items.netEarnings" } } },
+      { $sort: { _id: 1 } },
+    ]).toArray();
+    res.json({
+      success: true,
+      data: {
+        products: counts,
+        totalSales: salesStats[0]?.totalSales || 0,
+        grossSales: Number((salesStats[0]?.grossSales || 0).toFixed(2)),
+        platformCommission: Number((salesStats[0]?.platformCommission || 0).toFixed(2)),
+        netEarnings: Number((salesStats[0]?.netEarnings || 0).toFixed(2)),
+        monthlySales: monthlySales.map((m) => ({ month: m._id, sales: m.sales, earnings: Number(m.earnings.toFixed(2)) })),
+      },
+    });
+  } catch (err) { next(err); }
+});
+
+app.get("/api/dashboard/admin", verifyToken, verifyAdmin, async (req, res, next) => {
+  try {
+    const { users, products, orders } = getCollections();
+    const [userCounts, productCounts, orderStats, monthlyRevenue] = await Promise.all([
+      users.aggregate([{ $group: { _id: "$role", count: { $sum: 1 } } }]).toArray(),
+      products.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }]).toArray(),
+      orders.aggregate([{ $match: { paymentStatus: "paid" } }, { $group: { _id: null, totalOrders: { $sum: 1 }, grossRevenue: { $sum: "$totalAmount" } } }]).toArray(),
+      orders.aggregate([{ $match: { paymentStatus: "paid" } }, { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$createdAt" } }, revenue: { $sum: "$totalAmount" } } }, { $sort: { _id: 1 } }]).toArray(),
+    ]);
+    const rolesMap = { buyer: 0, seller: 0, admin: 0 };
+    let totalUsers = 0;
+    for (const r of userCounts) { totalUsers += r.count; if (r._id in rolesMap) rolesMap[r._id] = r.count; }
+    const prodMap = { pending: 0, approved: 0, rejected: 0 };
+    for (const p of productCounts) { if (p._id in prodMap) prodMap[p._id] = p.count; }
+    res.json({
+      success: true,
+      data: {
+        totalUsers,
+        totalSellers: rolesMap.seller,
+        pendingApprovals: prodMap.pending,
+        totalOrders: orderStats[0]?.totalOrders || 0,
+        grossRevenue: Number((orderStats[0]?.grossRevenue || 0).toFixed(2)),
+        monthlyRevenue: monthlyRevenue.map((m) => ({ month: m._id, revenue: Number(m.revenue.toFixed(2)) })),
+      },
+    });
+  } catch (err) { next(err); }
+});
+
+// --- AI Recommendations ---
+app.post("/api/ai/recommend", async (req, res, next) => {
+  try {
+    const query = (req.body.query || "").trim();
+    if (!query) return res.status(400).json({ success: false, message: "Please enter a query." });
+    const { products } = getCollections();
+    const allApproved = await products.find({ status: "approved" }).limit(30).toArray();
+    if (GEMINI_API_KEY) {
+      try {
+        const catalogText = allApproved.map((p) => `ID:${p._id} | Name:${p.name} | Category:${p.category} | Desc:${p.shortDescription}`).join("\n");
+        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${GEMINI_API_KEY}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: `Recommend up to 4 products for "${query}" from:\n${catalogText}\nReturn JSON: {"summary":"...","ids":["..."]}` }] }],
+            generationConfig: { responseMimeType: "application/json" },
+          }),
+        });
+        if (response.ok) {
+          const data = await response.json();
+          const parsed = JSON.parse(data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}");
+          const idSet = new Set(parsed.ids || []);
+          const matched = allApproved.filter((p) => idSet.has(String(p._id)));
+          if (matched.length > 0) return res.json({ success: true, summary: parsed.summary, recommendations: matched.slice(0, 4) });
+        }
+      } catch {}
+    }
+    const terms = query.toLowerCase().split(/\s+/).filter((t) => t.length > 2);
+    const scored = allApproved.map((p) => {
+      const hay = `${p.name} ${p.category} ${p.shortDescription} ${(p.tags || []).join(" ")}`.toLowerCase();
+      let score = 0;
+      for (const t of terms) if (hay.includes(t)) score += 2;
+      return { p, score };
+    }).sort((a, b) => b.score - a.score);
+    res.json({ success: true, summary: `Top recommended products for "${query}"`, recommendations: scored.slice(0, 4).map((s) => s.p) });
+  } catch (err) { next(err); }
+});
+
+app.use((req, res) => res.status(404).json({ success: false, message: `Route not found: ${req.method} ${req.originalUrl}` }));
+app.use((err, req, res, next) => {
+  console.error("Server Error:", err);
+  res.status(err.statusCode || 500).json({ success: false, message: err.message || "Internal server error" });
+});
+
 if (require.main === module) {
-  app.listen(env.PORT, () => {
-    console.log(`PixelMart Server listening on http://localhost:${env.PORT}`);
+  connectDB().then(() => {
+    app.listen(PORT, () => console.log(`PixelMart Server listening on http://localhost:${PORT}`));
+  }).catch((err) => {
+    console.error("Failed to start server:", err);
+    process.exit(1);
   });
 }
 
-// Export app for serverless platforms like Vercel
 module.exports = app;
